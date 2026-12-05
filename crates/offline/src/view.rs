@@ -3,7 +3,8 @@
 //! 绘制在 `pages/`，用户动作（新建、取回、删除）在 `actions.rs`，对话框在 `dialogs/`。
 //!
 //! 刷新策略：进入页面与手动刷新拉额度 + 第一页；只有页面可见（主窗口当前路由是本页且窗口可见）
-//! 并且已加载的任务里有未结束的，才每 5 秒重拉第一页并按 id 合并；任务由未结束变结束时顺带刷新
+//! 并且已加载的任务里有未结束的，才每 5 秒重拉第一页并按 id 合并（第一页以外仍未结束的任务，每次
+//! 另外逐个拉详情，数量有上限）；任务由未结束变结束时顺带刷新
 //! 额度。其余情况零请求，连定时器也不挂。账号变化（登出 / 换号）时清空并重载，旧请求回来按
 //! `account_epoch` 丢弃。
 //!
@@ -14,7 +15,7 @@ use std::{cell::Cell, collections::HashSet, rc::Rc, sync::Arc, time::Duration, t
 
 use fluxdown_protocol::{
     AgentEvent, AgentPreferencesDto, AgentSnapshot, OfflineListParams, OfflineQuotaDto,
-    OfflineTaskPageDto, RpcErrorData, ServiceEvent,
+    OfflineTaskDto, OfflineTaskPageDto, RpcErrorData, ServiceEvent,
 };
 use fluxdown_ui_components::toast;
 use fluxdown_ui_i18n::Translator;
@@ -133,6 +134,8 @@ pub struct OfflineView {
     pub(crate) filter: TaskFilter,
     pub(crate) layout: Layout,
     pub(crate) refreshing: bool,
+    /// 最近一次发起刷新的时刻（窗口重新可见时据此决定要不要立即补刷）。
+    last_refresh: Option<Instant>,
     pub(crate) loading_more: bool,
     polling: bool,
     /// 渲染用的当前时间（进入页面、每次刷新与本地重绘时更新，不在渲染里取，保证一帧内一致）。
@@ -163,6 +166,8 @@ pub struct OfflineView {
     // 行操作进行中的任务 id
     pub(crate) deleting: HashSet<String>,
     pub(crate) fetching: HashSet<String>,
+    /// 正在补刷新详情的后续页任务 id（见 [`OfflineView::refresh_tail`]）。
+    tail_refreshing: HashSet<String>,
 }
 
 impl OfflineView {
@@ -197,8 +202,7 @@ impl OfflineView {
         let this = cx.weak_entity();
         let visibility = window.observe_window_visibility(move |visibility, _, cx| {
             let Ok(()) = this.update(cx, |this, cx| {
-                this.window_visible = visibility.is_visible();
-                this.sync_timers(cx);
+                this.visibility_changed(visibility.is_visible(), cx);
             }) else {
                 // 视图已释放，观察随之失效。
                 return;
@@ -220,6 +224,7 @@ impl OfflineView {
             filter: TaskFilter::default(),
             layout: Layout::default(),
             refreshing: false,
+            last_refresh: None,
             loading_more: false,
             polling: false,
             now: local_now(),
@@ -240,6 +245,7 @@ impl OfflineView {
             create_dialog: None,
             deleting: HashSet::new(),
             fetching: HashSet::new(),
+            tail_refreshing: HashSet::new(),
         }
     }
 
@@ -338,6 +344,7 @@ impl OfflineView {
         self.creating = false;
         self.deleting.clear();
         self.fetching.clear();
+        self.tail_refreshing.clear();
         self.gate = match self.account {
             Account::SignedIn(_) | Account::Unknown => Gate::Loading,
             Account::SignedOut => Gate::SignedOut,
@@ -354,6 +361,23 @@ impl OfflineView {
         self.window_visible = window.is_visible();
         self.touch_clock();
         self.start_refresh(Refresh::Full, cx);
+        self.sync_timers(cx);
+    }
+
+    /// 窗口可见性变化。轮询在窗口不可见（最小化、被其他窗口完全遮挡）时停下，列表停在旧数据上；
+    /// 重新可见时先立即补一次刷新再恢复轮询，不让用户对着过期状态等一个轮询间隔。距上次刷新
+    /// 不足一个轮询间隔时不补，避免遮挡状态来回切换时连发请求。
+    fn visibility_changed(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let shown = visible && !self.window_visible;
+        self.window_visible = visible;
+        if shown
+            && self.poll_wanted(cx)
+            && self
+                .last_refresh
+                .is_none_or(|at| at.elapsed() >= POLL_INTERVAL)
+        {
+            self.start_refresh(Refresh::Poll, cx);
+        }
         self.sync_timers(cx);
     }
 
@@ -374,6 +398,7 @@ impl OfflineView {
             return;
         }
         self.refreshing = true;
+        self.last_refresh = Some(Instant::now());
         self.touch_clock();
         let epoch = self.account_epoch;
         let port = Arc::clone(&self.port);
@@ -417,6 +442,7 @@ impl OfflineView {
                 }
             }
         }
+        let mut stale = Vec::new();
         match fetched.page {
             Some(Ok(page)) => {
                 if !page.signed_in {
@@ -426,7 +452,7 @@ impl OfflineView {
                     cx.notify();
                     return;
                 }
-                self.list.merge_first_page(page);
+                stale = self.list.merge_first_page(page);
                 self.gate = Gate::Ready;
                 // 任务由未结束变结束：额度占用随之变化。
                 if kind == Refresh::Poll && self.list.any_finished_since(before) {
@@ -441,6 +467,7 @@ impl OfflineView {
         }
         self.list_changed(cx);
         cx.notify();
+        self.refresh_tail(stale, cx);
     }
 
     /// 记下额度并据此决定页面状态；返回「已登录且已开通」（可以继续看任务）。
@@ -512,6 +539,64 @@ impl OfflineView {
             };
         })
         .detach();
+    }
+
+    /// 第一页刷新不到的未结束任务（已翻出的后续页里的）：逐个拉详情补刷新，进度与阶段才不会停在
+    /// 旧值。每个任务一次请求、互相并发；同一任务上一次还没回来就不重复发。
+    fn refresh_tail(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        if self.stale {
+            return;
+        }
+        let epoch = self.account_epoch;
+        for id in ids {
+            if !self.tail_refreshing.insert(id.clone()) {
+                continue;
+            }
+            let future = self.port.get(id.clone());
+            cx.spawn(async move |this, cx| {
+                let result = future.await;
+                let Ok(()) = this.update(cx, |this, cx| {
+                    if this.account_epoch != epoch {
+                        return;
+                    }
+                    this.tail_refreshing.remove(&id);
+                    this.apply_tail_task(&id, result, cx);
+                }) else {
+                    // 页面已释放，停止回写。
+                    return;
+                };
+            })
+            .detach();
+        }
+    }
+
+    fn apply_tail_task(
+        &mut self,
+        id: &str,
+        result: Result<OfflineTaskDto, RpcErrorData>,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = match result {
+            Ok(task) => self.list.refresh_existing(task),
+            Err(error) if errors::is_not_found(&error) => self.list.remove(id),
+            Err(error) => {
+                log::debug!("offline task refresh failed ({id}): {error:?}");
+                false
+            }
+        };
+        if !changed {
+            return;
+        }
+        // 这个任务进来时是未结束的：现在结束（或已被删除）就顺带刷新额度占用。
+        if self
+            .list
+            .find(id)
+            .is_none_or(|task| task.phase.is_terminal())
+        {
+            self.refresh_quota(cx);
+        }
+        self.list_changed(cx);
+        cx.notify();
     }
 
     /// 翻下一页。
