@@ -41,6 +41,9 @@ pub mod bt_task_files;
 /// 已完成 BT 任务的完整性校验（按 piece 表重哈希落盘数据）。
 #[cfg(feature = "bt")]
 pub mod bt_verify;
+/// 离线下载节点的有界窗口 BT 取数（独立会话 + 按上传分片落盘的存储）。仅 `bt-window` feature 下编译。
+#[cfg(feature = "bt-window")]
+pub mod bt_window;
 /// 外部捕获的分类保存目录路由：建任务时选初始目录，完成前按最终文件名复核落点。
 pub mod category_route;
 pub mod cdn;
@@ -127,6 +130,7 @@ pub mod selection;
 pub mod site_auth;
 /// Host-local default HTTP headers for download requests.
 pub mod site_request_headers;
+pub mod site_user_agent;
 /// 任务整个下载期的速度曲线与统计（持久化，任务完成后可回看）。
 pub mod speed_history;
 pub mod speed_limiter;
@@ -383,13 +387,20 @@ impl Engine {
             sink.clone(),
             selector.clone(),
         )?;
-        manager.set_protocol_proxies(&db.get_all_config().await?);
+        let settings = db.get_all_config().await?;
+        manager.set_protocol_proxies(&settings);
         if let Some(raw) = db.get_config(site_request_headers::KEY).await? {
             match site_request_headers::SiteRequestHeaders::parse(&raw) {
                 Ok(rules) => manager.set_site_request_headers(rules),
                 Err(error) => {
                     logger::log_info!("[engine] Invalid site request header rules: {error}");
                 }
+            }
+        }
+        if let Some(raw) = settings.get(site_user_agent::CONFIG_KEY) {
+            match site_user_agent::Rules::parse(raw) {
+                Ok(rules) => manager.set_site_user_agent_rules(rules),
+                Err(error) => tracing::warn!(%error, "Ignoring invalid download User-Agent rules"),
             }
         }
         // 组装并注入插件管理器（feature 关时整块不编译，下载主链路零变化）。
