@@ -49,7 +49,8 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// `ErrorReason::{OfflineDeliveryMonthlyExceeded,OfflineDeliveryDailyExceeded}`（纯增量），
 /// v36 增加高负载自动限速游戏模式：`daemon.throttle.set`、`agent.gameMode.setManual`、
 /// `AgentSnapshot.gameMode` 与 `AgentEvent::GameModeChanged`。
-pub const PROTOCOL_VERSION: u32 = 36;
+/// v37 增加按客户端能力过滤的批量捕获通知 `AgentEvent::CaptureBatchTasksStarted`。
+pub const PROTOCOL_VERSION: u32 = 37;
 /// 旧客户端不能解析 v19 起的协议语义，必须在握手时拒绝混用。
 pub const MIN_PROTOCOL_VERSION: u32 = 19;
 /// 服务收到 `system.shutdown` 而退出时的 WebSocket 关闭原因：客户端据此停止重连与重拉。
@@ -58,6 +59,8 @@ pub const CLOSE_REASON_SERVICE_QUIT: &str = "service-quit";
 /// 重连后服务版本变化即重新加载页面（SPA 内嵌于新二进制）。桌面形态的更新重启仍以
 /// [`CLOSE_REASON_SERVICE_QUIT`] 关闭，由 agent 退出后重新拉起桌面界面。
 pub const CLOSE_REASON_SERVICE_RESTART: &str = "service-restart";
+/// The agent's forwarded daemon capabilities changed; reconnect to negotiate them again.
+pub const CLOSE_REASON_CAPABILITIES_CHANGED: &str = "capabilities-changed";
 /// 客户端接收服务端 WebSocket 消息（含单帧）的上限。快照与整表替换都只带头部、任务表经
 /// `system.taskPage` 分页（每页 ≤ [`crate::TASK_PAGE_MAX_LIMIT`] 行，约 4 MB），任务数再多单帧
 /// 也不随之增长；上限留足 RSS 条目、日志等大应答的余量，同时让异常大帧尽早失败而不是吃满内存。
@@ -361,12 +364,8 @@ fn validate_jsonrpc_version(version: &str) -> Result<(), RpcErrorData> {
 
 fn invalid_rpc_field(field: &str) -> RpcErrorData {
     RpcErrorData {
-        code: ApplicationErrorCode::InvalidArgument,
-        retryable: false,
         field: Some(field.to_owned()),
-        revision: None,
-        reason: None,
-        plugin_detail: None,
+        ..RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
     }
 }
 

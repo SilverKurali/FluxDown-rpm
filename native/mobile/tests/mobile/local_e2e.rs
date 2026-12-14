@@ -227,6 +227,8 @@ fn create_request(url: String) -> CreateTaskRequestDto {
         save_site_auth: false,
         unattended: false,
         offered_save_dir: None,
+        fresh_download: false,
+        name_is_hint: false,
     }
 }
 
@@ -525,6 +527,7 @@ async fn local_host_imports_chunked_batches_with_per_item_rejection() {
         .map(|index| ImportItemDto {
             url: server.url(&format!("import-{index}.bin")),
             file_name: String::new(),
+            name_is_hint: false,
             // 第 7 条的校验值非法：只拒绝它，不影响同块其余条目。
             checksum: if index == 7 {
                 "not-a-checksum".to_owned()

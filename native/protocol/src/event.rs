@@ -140,6 +140,28 @@ impl DaemonSnapshot {
             .and_then(|index| self.tasks.get(index))
     }
 
+    /// Correct a completed row's directory flag only if the scanned path still matches.
+    pub fn update_task_directory(
+        &mut self,
+        task_id: &str,
+        save_dir: &str,
+        file_name: &str,
+        is_directory: bool,
+    ) -> bool {
+        let Some(task) = self.task_mut(task_id) else {
+            return false;
+        };
+        if task.status != 3
+            || task.save_dir != save_dir
+            || task.file_name != file_name
+            || task.is_directory == is_directory
+        {
+            return false;
+        }
+        task.is_directory = is_directory;
+        true
+    }
+
     /// Prepare repeated task lookups after a snapshot clone or replacement.
     pub fn ensure_task_index(&mut self) {
         self.ensure_index();
@@ -385,6 +407,9 @@ pub struct AgentSnapshot {
     /// AI 助手配置与进行中 / 最近结束的执行（未登录时为空）。
     #[serde(default)]
     pub assistant: crate::AssistantStateDto,
+    /// Agent-local completion identities used to validate outstanding desktop proofs on resync.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub task_window_completed_runs: BTreeMap<String, String>,
 }
 
 impl AgentSnapshot {
@@ -412,6 +437,7 @@ impl AgentSnapshot {
             update: self.update.clone(),
             cloud_notify: self.cloud_notify.clone(),
             assistant: self.assistant.clone(),
+            task_window_completed_runs: self.task_window_completed_runs.clone(),
         }
     }
 }
@@ -561,6 +587,8 @@ pub enum AgentEvent {
     /// `flux.tasks.create` 新建）。一次性通知，不进快照；官方 UI 据此为单任务弹出进度窗口。
     /// 失败条目不在列表中。
     CaptureTasksStarted(Vec<String>),
+    /// A batch with one confirmed creation; a notice only, never a task-window intent.
+    CaptureBatchTasksStarted(Vec<String>),
     /// 外部来源恢复的已有任务（插件页面脚本经 `flux.tasks.resume`）。一次性通知，不进快照；
     /// 官方 UI 对单任务按「重新开始」规则（须见到命令后的新状态）弹出进度窗口。
     CaptureTasksResumed(Vec<String>),
@@ -568,6 +596,37 @@ pub enum AgentEvent {
     /// `sessionExpired`；账号停用 → `accountDisabled`）。一次性通知，不进快照；紧随其后会有
     /// `SessionChanged(None)`。用户主动登出 / 删除本设备不发送。
     SessionRevoked(crate::ErrorReason),
+}
+
+/// A queued desktop task-window intent returned by the UI readiness handshake.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "taskId", rename_all = "camelCase")]
+pub enum TaskWindowLaunch {
+    Started(String),
+    Resumed(String),
+    CompletedResume(CompletedTaskWindowResume),
+}
+
+impl TaskWindowLaunch {
+    #[must_use]
+    pub fn task_id(&self) -> &str {
+        match self {
+            Self::Started(id) | Self::Resumed(id) => id,
+            Self::CompletedResume(resume) => &resume.task_id,
+        }
+    }
+}
+
+/// Evidence that a queued external resume already finished before UI delivery.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletedTaskWindowResume {
+    pub task_id: String,
+    pub run_id: String,
+    /// The agent projection had applied the completion by this event sequence.
+    /// Absent on agents that did not send a projection cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u64>,
 }
 
 /// `service.event` notification 的事件主体。
@@ -629,6 +688,15 @@ impl DaemonEvent {
 }
 
 impl AgentEvent {
+    /// A replacement snapshot does not prove that a task stayed in the same run.
+    #[must_use]
+    pub fn replaces_daemon_snapshot(&self) -> bool {
+        matches!(
+            self,
+            Self::DaemonSnapshotReplaced(_) | Self::Daemon(DaemonEvent::SnapshotReplaced(_))
+        )
+    }
+
     /// 广播 / 线上形态：见 [`DaemonEvent::into_wire`]；`DaemonSnapshotReplaced` 同样去掉表。
     #[must_use]
     pub fn into_wire(self) -> Self {
@@ -656,10 +724,25 @@ impl ServiceEvent {
     /// 本事件是否要求接收方分页重载表。
     #[must_use]
     pub fn reloads_tables(&self) -> bool {
-        match self {
-            Self::Daemon(event) => event.reloads_tables(),
-            Self::Agent(event) => event.reloads_tables(),
-        }
+        self.table_reload_totals().is_some()
+    }
+
+    /// Task and queue totals for the next paging round, if this event starts one.
+    #[must_use]
+    pub fn table_reload_totals(&self) -> Option<(Option<u64>, Option<u64>)> {
+        let (tasks, queue) = match self {
+            Self::Daemon(DaemonEvent::SnapshotReplaced(snapshot))
+            | Self::Agent(AgentEvent::DaemonSnapshotReplaced(snapshot))
+            | Self::Agent(AgentEvent::Daemon(DaemonEvent::SnapshotReplaced(snapshot))) => {
+                (snapshot.task_total, snapshot.queue_total)
+            }
+            Self::Daemon(DaemonEvent::TablesReloading { tasks, queue })
+            | Self::Agent(AgentEvent::Daemon(DaemonEvent::TablesReloading { tasks, queue })) => {
+                (*tasks, *queue)
+            }
+            _ => return None,
+        };
+        (tasks.is_some() || queue.is_some()).then_some((tasks, queue))
     }
 }
 
@@ -768,6 +851,9 @@ pub fn apply_queue_order(
 
 /// 将同源 agent 增量应用于完整 DTO 投影；daemon 与桌面会话共享此规则。
 pub fn apply_agent_event(snapshot: &mut AgentSnapshot, event: &AgentEvent) {
+    if event.replaces_daemon_snapshot() {
+        snapshot.task_window_completed_runs.clear();
+    }
     match event {
         AgentEvent::Daemon(event) => apply_daemon_event(&mut snapshot.daemon, event),
         AgentEvent::DaemonSnapshotReplaced(daemon) => snapshot.daemon.clone_from(daemon),
@@ -827,6 +913,7 @@ pub fn apply_agent_event(snapshot: &mut AgentSnapshot, event: &AgentEvent) {
         AgentEvent::CloudNotifyChanged(state) => snapshot.cloud_notify.clone_from(state),
         AgentEvent::AssistantChanged(state) => snapshot.assistant.clone_from(state),
         AgentEvent::CaptureTasksStarted(_)
+        | AgentEvent::CaptureBatchTasksStarted(_)
         | AgentEvent::CaptureTasksResumed(_)
         | AgentEvent::SessionRevoked(_) => {}
     }

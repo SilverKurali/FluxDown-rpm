@@ -27,6 +27,7 @@ fluxdown_protocol = { path = "../protocol" }
 fluxdown_ui_i18n = { version = "0.1.0", path = "../../crates/i18n", optional = true }
 fs2 = "0.4.3"
 futures-util = "0.3.32"
+h2 = "0.4"
 hex = "0.4"
 # 账户头像规范化（cloud/avatar.rs，所有构建）与桌面应用图标（app_icon，desktop）共用。
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
@@ -47,6 +48,9 @@ tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }
 tray-icon = { version = "0.24.2", default-features = false, features = ["gtk"], optional = true }
 uuid = { version = "1.23.4", features = ["v4", "serde"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tokio = { version = "1.52.3", features = ["test-util"] }
 
 # 阻止系统休眠仅在桌面三平台存在（keepawake 不支持 Android / iOS）。
 [target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]

@@ -33,6 +33,8 @@ interface HostSession {
 
     // daemon.task.*
     suspend fun createTask(request: CreateTaskRequest): String
+    /** Restart on the owning host; [request] is used only if the host requires recreation. */
+    suspend fun redownloadTask(taskId: String, request: CreateTaskRequest): String
     suspend fun pause(taskId: String)
     suspend fun resume(taskId: String)
     suspend fun delete(taskId: String, deleteFiles: Boolean)
@@ -93,6 +95,9 @@ data class CreateTaskRequest(
     val offeredSaveDir: String? = null,
     /** 免打扰外部捕获：跳过 BT 文件 / 画质 / 变体二次选择（同 `daemon.task.create.unattended`）。 */
     val unattended: Boolean = false,
+    val freshDownload: Boolean = false,
+    /** 来自浏览器的建议文件名，解析器可替换。 */
+    val nameIsHint: Boolean = false,
 )
 
 /** 主机推送给 UI 仓库的信号（对应 UniFFI `HostSignal`）。 */
