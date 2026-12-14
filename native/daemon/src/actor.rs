@@ -76,6 +76,7 @@ pub enum ActorOperation {
         request: Box<CreateTaskRequest>,
         torrent_file_bytes: Vec<u8>,
         hint_file_size: i64,
+        hls_hint: bool,
         /// 参照文件名（浏览器捕获的原始名），见 `DaemonCreateTaskParams::name_hint`。
         name_hint: String,
         name_is_hint: bool,
@@ -730,6 +731,7 @@ async fn run_actor(
     let mut redownload_timers = tokio::task::JoinSet::new();
 
     loop {
+        let rss_dispatch = engine.manager.rss.next_dispatch();
         tokio::select! {
             _ = cancel.cancelled() => break,
             Some(command) = commands.recv() => {
@@ -870,6 +872,11 @@ async fn run_actor(
             },
             _ = queue_positions.tick() => engine.manager.flush_queue_positions(),
             _ = rss_poll.tick() => engine.manager.tick_rss_sources(),
+            () = async {
+                if let Some(deadline) = rss_dispatch {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if rss_dispatch.is_some() => engine.manager.tick_rss_sources(),
             event = receive_rss_event(&mut rss_events), if rss_events.is_some() => {
                 arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
                 if let Some(event) = event { engine.manager.on_rss_event(event).await; }
@@ -1463,6 +1470,7 @@ async fn execute_operation(
             request,
             mut torrent_file_bytes,
             hint_file_size,
+            hls_hint,
             name_hint,
             name_is_hint,
             browser_source,
@@ -1499,6 +1507,7 @@ async fn execute_operation(
                     cookies: request.cookies,
                     referrer: request.referrer,
                     hint_file_size,
+                    hls_hint,
                     name_hint,
                     name_is_hint,
                     browser_source: browser_source.and_then(|source| {
@@ -1912,6 +1921,7 @@ async fn execute_operation(
                     user_agent: common.user_agent.clone(),
                     queue_id: queue_id.clone(),
                     checksum: item.checksum,
+                    hls_hint: item.hls_hint,
                     ignore_tls_errors: common.ignore_tls_errors,
                     extra_headers: extra_headers.clone(),
                     start_paused: common.start_paused,
@@ -4185,6 +4195,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rss_actor_releases_a_site_and_wakes_its_backlog_after_cooldown() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::TcpListener;
+        use tokio::time::{Instant, timeout};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_, dir) = open_db().await;
+        let dir_text = dir.to_string_lossy().into_owned();
+        let mut engine = fluxdown_engine::Engine::new(
+            fluxdown_engine::EngineConfig {
+                max_concurrent: 1,
+                speed_limit_bps: 0,
+                upload_limit_bps: 0,
+                default_save_dir: dir_text.clone(),
+                app_data_dir: dir_text,
+                bt_config: Default::default(),
+                proxy_config: fluxdown_engine::proxy_config::ProxyConfig {
+                    mode: fluxdown_engine::proxy_config::ProxyMode::None,
+                    ..Default::default()
+                },
+                user_agent: String::new(),
+                data_dir_override: Some(dir.clone()),
+                database_url: None,
+            },
+            Arc::new(fluxdown_engine::NoopSink),
+            Arc::new(fluxdown_engine::NoopSelection),
+        )
+        .await
+        .unwrap();
+        for path in ["first", "second"] {
+            engine
+                .manager
+                .rss
+                .create_source(
+                    fluxdown_engine::rss::model::RssSourceInfo {
+                        url: format!("http://{addr}/{path}"),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let receivers = crate::runtime::take_engine_receivers(&mut engine).unwrap();
+        let events = crate::event_hub::DaemonEventHub::new(Default::default(), 32);
+        let selections = crate::selection::DaemonSelection::new(events.clone());
+        let (actor, task) =
+            super::spawn_actor(engine, receivers, selections, events, Default::default());
+
+        let (first, _) = timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut first = BufReader::new(first);
+        let mut line = String::new();
+        first.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("GET /first "), "{line}");
+        while line != "\r\n" {
+            line.clear();
+            assert_ne!(first.read_line(&mut line).await.unwrap(), 0);
+        }
+        assert!(
+            timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+        let response_started = Instant::now();
+        // Even on failure, the next same-site feed must start before the 60s tick.
+        first
+            .get_mut()
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let (second, _) = timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response_started.elapsed() >= Duration::from_secs(1));
+        line.clear();
+        let mut second = BufReader::new(second);
+        second.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("GET /second "), "{line}");
+        drop(second);
+
+        actor.shutdown().await.unwrap();
+        task.await.unwrap();
+        if let Err(error) = tokio::fs::remove_dir_all(dir).await {
+            eprintln!("actor RSS test directory removal failed: {error}");
+        }
+    }
+
+    #[tokio::test]
     async fn default_queue_applies_only_to_unspecified_and_existing_queues() {
         let (db, dir) = open_db().await;
         db.init_default_config("/tmp").await.expect("seed config");
@@ -4571,6 +4676,7 @@ mod tests {
             ),
             torrent_file_bytes: torrent,
             hint_file_size: 0,
+            hls_hint: false,
             name_hint: String::new(),
             name_is_hint: false,
             browser_source: None,
@@ -6463,6 +6569,7 @@ mod tests {
             name_hint: None,
             name_is_hint: false,
             checksum: checksum.to_owned(),
+            hls_hint: false,
         };
         let operation = || ActorOperation::CreateTasks {
             batch_id: "batch-1".to_owned(),
@@ -6578,6 +6685,7 @@ mod tests {
             name_hint: None,
             name_is_hint: false,
             checksum: String::new(),
+            hls_hint: false,
         };
         let operation = ActorOperation::CreateTasks {
             batch_id: "route-batch".to_owned(),

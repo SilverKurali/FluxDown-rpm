@@ -6139,9 +6139,8 @@ async fn do_segment(
     }
     spec.confirm(&used);
     // 记录 SYS 租约实际连接的 HTTPS 对端（域名取跟随重定向后的最终 URL）。
-    if sys_lease
+    if crate::cdn::sys_peer_allowed(sys_lease, resp.url().scheme() == "https")
         && let Some(cell) = sys_peer
-        && resp.url().scheme() == "https"
         && let (Some(host), Some(addr)) = (resp.url().domain(), resp.remote_addr())
         && let Ok(mut slot) = cell.lock()
     {
@@ -6584,7 +6583,7 @@ async fn do_segment(
     // 并存，才有资格学习域名连接上限。
     let _active_response = generation_evidence.response_started(seg_idx);
 
-    let mut stream = resp.bytes_stream().inspect(|chunk| {
+    let mut stream = crate::downloader::response_stream(resp).inspect(|chunk| {
         if let (Some(counts), Ok(bytes)) = (&byte_counts.replacement, chunk) {
             counts
                 .received
