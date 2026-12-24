@@ -73,6 +73,10 @@ BT 防吸血名字规则（用户 2026-11-12 决定）：按客户端名 / Peer 
 
 静默自动更新（用户 2026-11-15 决定，#326）：默认关、设备本地显式开启；仅全部桌面窗口关闭、无下载 / 做种活动且无需提权时自动安装并重启后台服务，不主动开窗。Android 仍须系统确认，系统包授权不绕过。
 
+### Windows 签名
+
+2026-12-23：稳定版与 rc 的 Windows 产物都用 SignPath Foundation 证书签名，采用「GitHub `signpath-release` 环境人工审批 → 脚本调 SignPath API 批准」。SignPath 条款要求每次发布人工批准，用户知悉以 API 代点可能不被认可、证书可能被撤销，仍决定采用。人工审批不得移除，agent 不得代批。实现见 `ops.md` 构建矩阵，操作见 `release` skill。
+
 ### AI 助手
 
 AI 助手对话（用户 2026-11-28 决定）：用户主动提问时发给 FluxCloud / 模型服务商的问题、图片与本机只读工具结果（任务名、`~` 路径、去凭据地址、脱敏设置 / 日志）不属于遥测，官网隐私政策披露；写入或连接用户指定地址 / 第三方的工具须确认，`fd_list_components` 这类查自有固定端点的只读工具免确认；MCP 工具不强制只读，由后台管理员负责；每次提问由当前客户端声明可用本机工具。
@@ -143,7 +147,7 @@ flowchart TB
 
 **要点**：
 - `fluxdown_api` 只依赖 `&dyn ApiHost`，不碰引擎——同一套 HTTP 面（脚本接管 + aria2 JSON-RPC（POST 与 WS）+ MCP + `/api/v1` 管理 + OpenAPI）可服务任意宿主。
-- 生产链路：GPUI 桌面与 headless 共用 agent + daemon（`AgentApiHost` 将 HTTP 操作转发给 daemon；daemon 的 `actor.rs` 独占引擎）；原生 Android/iOS 经 `native/mobile` 复用进程内 agent + daemon 或远端 `/rpc`。持有引擎的 actor **必须** drain `resolve_rx`（off-actor 插件解析回流）与 `plugin_retry_rx`，否则命中 resolver 的下载会永久挂起。
+- 生产链路：GPUI 桌面与 headless 共用 agent + daemon（`AgentApiHost` 将 HTTP 操作转发给 daemon；daemon 的 `actor.rs` 独占引擎）；原生 Android/iOS 经 `native/mobile` 复用进程内 agent + daemon 或远端 `/rpc`。宿主只驱动 `Engine::next` / `handle` / `stop`，不接管引擎内部通道。
 - 客户端捕获汇入 agent 的同一捕获/确认队列：扩展经 NMH IPC，用户脚本经 `:17800/download`，桌面经 `/rpc` 提交；不是所有前端都经过 HTTP `/download`。
 - **并发模型**: current_thread tokio actor 串行化写；每个下载 spawn 独立 task + CancellationToken；插件 resolve 永不阻塞 actor（off-actor spawn + 通道回流）。
 
