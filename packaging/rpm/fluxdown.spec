@@ -8,7 +8,7 @@ Version:        %{_version}
 Release:        %{_release}%{?dist}
 Summary:        Free IDM-alternative download manager
 License:        AGPL-3.0-only
-URL:            https://fluxdown.zerx.dev
+URL:            https://fluxdown.com
 BuildArch:      x86_64
 
 # ELF NEEDED 由 rpmbuild 自动生成；这里再显式声明顶层依赖兜底（CI 在 Ubuntu 上构建，
