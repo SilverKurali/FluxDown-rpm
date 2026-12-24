@@ -34,7 +34,7 @@ done
 cat >"$STAGE/opt/fluxdown/flux_down" <<'FWD'
 #!/bin/sh
 dir="$(dirname "$(readlink -f "$0")")"
-if [ "$1" = "--silentStart" ]; then
+if [ "${1:-}" = "--silentStart" ]; then
   shift
   exec "$dir/fluxdown-agent" --autostart "$@"
 fi

@@ -128,7 +128,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y rpm \
+          sudo apt-get install -y rpm jq \
             clang cmake pkg-config \
             libasound2-dev libfontconfig-dev libfreetype-dev libglib2.0-dev \
             libwayland-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev \
@@ -144,7 +144,13 @@ jobs:
           cache-on-failure: true
 
       - name: Build desktop, agent, daemon and browser relay
+        env:
+          # FLUXCLOUD_BASE_URL 为空时不导出（与 release.yml 一致，避免 option_env! 写入空串）。
+          FLUXCLOUD_BASE_URL_SECRET: ${{ secrets.FLUXCLOUD_BASE_URL }}
         run: |
+          if [ -n "$FLUXCLOUD_BASE_URL_SECRET" ]; then
+            export FLUXCLOUD_BASE_URL="$FLUXCLOUD_BASE_URL_SECRET"
+          fi
           cargo build --locked --release \
             -p fluxdown_ui_app -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh \
             --features fluxdown_agent/desktop --bins
@@ -178,19 +184,39 @@ jobs:
         run: |
           set -euo pipefail
           RPM=$(ls build/rpm/rpmbuild/RPMS/x86_64/fluxdown-*.rpm | head -n1)
-          BASE=$(basename "$RPM")
-          echo "RPM=$RPM"
+          # GitHub Release 会把资产名里的 '~' 等非 [A-Za-z0-9._-] 字符替换成 '.'；
+          # 上传前先显式规范化文件名，避免清理旧资产时因名字不一致把刚上传的版本化 RPM 误删
+          # （RPM 内部头部 %{VERSION} 仍保留 '~'，不影响 dnf 升级比较）。
+          ASSET_NAME=$(basename "$RPM" | sed 's/[^A-Za-z0-9._-]/./g')
+          ASSET_PATH="build/rpm/$ASSET_NAME"
+          echo "RPM=$RPM ASSET_NAME=$ASSET_NAME"
+          cp "$RPM" "$ASSET_PATH"
           cp "$RPM" build/rpm/fluxdown-latest-linux-x64.rpm
-          NOTES=$(printf '滚动更新：每日自动同步上游 main 并构建的 Fedora RPM。\n\n- 版本：%s（源码 main@%s）\n- 安装：sudo dnf install ./fluxdown-latest-linux-x64.rpm\n- 升级同命令，Release 号随构建单调递增\n' \
-            "$(rpm -qp --qf '%{VERSION}-%{RELEASE}' "$RPM")" "$(git rev-parse --short HEAD)")
+          HEAD_FULL=$(git rev-parse HEAD)
+          HEAD_SHORT=$(git rev-parse --short HEAD)
+          BUILT_AT=$(date -u '+%Y-%m-%d %H:%M UTC')
+          NOTES=$(printf '滚动更新：每日自动同步上游 main 并构建的 Fedora RPM。\n\n- 版本：%s（源码 main@%s）\n- 构建时间：%s\n- 安装：sudo dnf install ./fluxdown-latest-linux-x64.rpm\n- 升级同命令，Release 号随构建单调递增\n' \
+            "$(rpm -qp --qf '%{VERSION}-%{RELEASE}' "$RPM")" "$HEAD_SHORT" "$BUILT_AT")
           gh release view fork-rpm >/dev/null 2>&1 || \
             gh release create fork-rpm \
-              --title "FluxDown Fedora RPM（滚动更新）" --notes "$NOTES"
-          gh release edit fork-rpm --title "FluxDown Fedora RPM（滚动更新）" --notes "$NOTES"
-          # 先上传本次产物，再清理旧版本化 rpm：上传失败时旧资产还在，不会两头落空
-          gh release upload fork-rpm "$RPM" build/rpm/fluxdown-latest-linux-x64.rpm --clobber
-          NEWEST=$(basename "$RPM")
-          for name in $(gh release view fork-rpm --json assets --jq '.assets[].name' \
-              | grep '\.rpm$' | grep -v '^fluxdown-latest-linux-x64.rpm$' | grep -vxF "$NEWEST"); do
-            gh release delete-asset fork-rpm "$name" --yes || :
+              --title "FluxDown Fedora RPM（滚动更新）" --notes "初始化滚动发布..."
+          # 先上传并校验本次产物，再更新 Release 正文（写入 main@<sha>）与清理旧资产：
+          # 上传失败时自愈门仍能感知落差并在下次重跑，且旧资产不会两头落空。
+          gh release upload fork-rpm "$ASSET_PATH" build/rpm/fluxdown-latest-linux-x64.rpm --clobber
+          ASSETS=$(gh release view fork-rpm --json assets)
+          for expected in "$ASSET_NAME" "fluxdown-latest-linux-x64.rpm"; do
+            if ! printf '%s\n' "$ASSETS" | jq -e --arg name "$expected" '.assets | any(.name == $name)' >/dev/null; then
+              echo "::error::刚上传的资产 $expected 未出现在 Release 列表，中止发布并保留旧资产"
+              exit 1
+            fi
           done
+          # 将滚动 tag fork-rpm 同步到本次构建提交（非 v* tag，不会触发上游 release.yml）
+          gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/fork-rpm" \
+            -f sha="$HEAD_FULL" -F force=true >/dev/null || \
+            echo "::warning::未能更新 fork-rpm tag 指向 $HEAD_SHORT"
+          gh release edit fork-rpm --title "FluxDown Fedora RPM（滚动更新）" --notes "$NOTES"
+          while IFS= read -r name; do
+            [ -n "$name" ] || continue
+            gh release delete-asset fork-rpm "$name" --yes || :
+          done < <(printf '%s\n' "$ASSETS" | jq -r --arg newest "$ASSET_NAME" \
+            '.assets[].name | select(endswith(".rpm") and . != "fluxdown-latest-linux-x64.rpm" and . != $newest)')
