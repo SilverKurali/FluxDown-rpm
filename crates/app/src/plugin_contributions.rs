@@ -19,7 +19,7 @@ use fluxdown_ui_downloads::{
 };
 use fluxdown_ui_extensions::{PluginViewFactory, PluginViewSlot};
 use fluxdown_ui_plugin_ui::{
-    ViewContainer,
+    PluginWindowSpec, ViewContainer,
     contrib::{CommandRef, Contributions, ViewRef, view_for},
 };
 use fluxdown_ui_shell::{RouteId, ShellRoute};
@@ -197,6 +197,7 @@ pub(crate) fn install(cx: &mut App) {
     }
     cx.set_global(state);
     fluxdown_ui_plugin_ui::set_navigator(cx, Rc::new(navigate_for_plugin));
+    fluxdown_ui_plugin_ui::set_notice_window(cx, WindowRegistry::overlay_window);
     cx.subscribe(&session, |_, signal, cx| match signal {
         SessionSignal::Snapshot(snapshot) => {
             if let Some(body) = agent_body(snapshot) {
@@ -443,7 +444,7 @@ pub(crate) fn dialog_view_factory() -> PluginViewFactory {
             identity: plugin.identity.clone(),
             plugin_name: plugin.name.clone(),
             view: view.clone(),
-            package_dir: plugin.package_dir.clone(),
+            ui: PluginWindowSpec::from_view(plugin, view),
             package_revision: plugin.package_revision,
         };
         let container = match slot {

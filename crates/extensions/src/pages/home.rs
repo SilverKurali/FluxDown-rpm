@@ -128,6 +128,7 @@ impl ExtensionsView {
                         plugin,
                         catalog_by_id.get(id).copied(),
                         private_by_id.get(id).copied(),
+                        self.controller.host_version(),
                     ),
                     yanked: installed_version_yanked(yanked_source, plugin),
                 }
@@ -610,7 +611,7 @@ impl ExtensionsView {
                             && plugin.enabled
                             && plugin.package_dir.is_some()
                             && view.location == "window"
-                            && view.desktop.is_some()
+                            && (view.nsh.is_some() || view.desktop.is_some())
                     })
                     .map(|view| {
                         let target = plugin.clone();
